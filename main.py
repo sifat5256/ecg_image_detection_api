@@ -17,7 +17,7 @@ app = FastAPI(
 # Enable CORS for mobile/web apps
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allow all origins (for development)
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -34,10 +34,27 @@ async def load_model_on_startup():
         if not os.path.exists(MODEL_PATH):
             raise FileNotFoundError(f"Model file not found at {MODEL_PATH}")
         
-        model = load_model(MODEL_PATH)
-        print("✅ Model loaded successfully")
+        print(f"Loading model from {MODEL_PATH}...")
+        
+        # Load model with compile=False to avoid compatibility issues
+        model = load_model(MODEL_PATH, compile=False)
+        
+        # Manually compile the model
+        model.compile(
+            optimizer='adam',
+            loss='categorical_crossentropy',
+            metrics=['accuracy']
+        )
+        
+        print("✅ Model loaded and compiled successfully")
+        
+        # Print model summary for debugging
+        print("\n📊 Model Summary:")
+        model.summary()
+        
     except Exception as e:
         print(f"❌ Error loading model: {e}")
+        traceback.print_exc()
         raise
 
 # Class names (MUST match training order)
@@ -59,14 +76,15 @@ def root():
         "classes": class_names,
         "endpoints": {
             "predict": "/predict (POST)",
-            "health": "/health (GET)"
+            "health": "/health (GET)",
+            "docs": "/docs (Swagger UI)"
         }
     }
 
 @app.get("/health")
 def health_check():
     return {
-        "status": "healthy",
+        "status": "healthy" if model is not None else "unhealthy",
         "model_loaded": model is not None
     }
 
@@ -74,33 +92,52 @@ def health_check():
 async def predict_ecg_image(file: UploadFile = File(...)):
     try:
         if model is None:
-            return {"error": "Model not loaded"}
+            return {
+                "error": "Model not loaded. Please check server logs.",
+                "status": "error"
+            }
         
         # Validate file type
-        if not file.filename.lower().endswith((".jpg", ".jpeg", ".png", ".jfif")):
-            return {"error": "Unsupported file type. Upload JPG/PNG/JFIF image."}
+        allowed_extensions = (".jpg", ".jpeg", ".png", ".jfif", ".bmp")
+        if not file.filename.lower().endswith(allowed_extensions):
+            return {
+                "error": f"Unsupported file type. Allowed: {', '.join(allowed_extensions)}",
+                "status": "error"
+            }
+
+        print(f"📥 Processing file: {file.filename}")
 
         # Read image bytes
         image_bytes = await file.read()
+        print(f"📏 File size: {len(image_bytes)} bytes")
         
         # Convert bytes to numpy array (like cv2.imread)
         nparr = np.frombuffer(image_bytes, np.uint8)
         img_array = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         
         if img_array is None:
-            return {"error": "Failed to decode image"}
+            return {
+                "error": "Failed to decode image. Please ensure it's a valid image file.",
+                "status": "error"
+            }
+        
+        print(f"🖼️ Image shape before resize: {img_array.shape}")
         
         # Resize (matches training)
         img_array = cv2.resize(img_array, (IMG_SIZE, IMG_SIZE))
+        print(f"🖼️ Image shape after resize: {img_array.shape}")
         
-        # Normalize
+        # Normalize to [0, 1] range
         img_array = img_array.astype(np.float32) / 255.0
         
         # Add batch dimension
         img_array = np.expand_dims(img_array, axis=0)
+        print(f"🖼️ Final input shape: {img_array.shape}")
 
         # Predict
+        print("🔮 Running prediction...")
         predictions = model.predict(img_array, verbose=0)[0]
+        print(f"📊 Raw predictions: {predictions}")
 
         # Get results
         predicted_index = int(np.argmax(predictions))
@@ -108,18 +145,28 @@ async def predict_ecg_image(file: UploadFile = File(...)):
         confidence = float(predictions[predicted_index] * 100)
 
         # All probabilities
-        probs = {class_names[i]: float(predictions[i] * 100) for i in range(len(class_names))}
+        probs = {
+            class_names[i]: round(float(predictions[i] * 100), 2) 
+            for i in range(len(class_names))
+        }
+
+        print(f"✅ Prediction: {predicted_class} ({confidence:.2f}%)")
 
         return {
+            "status": "success",
             "predicted_class": predicted_class,
-            "confidence": confidence,
+            "confidence": round(confidence, 2),
             "probabilities": probs,
             "predicted_index": predicted_index
         }
 
     except Exception as e:
+        print(f"❌ Error during prediction: {str(e)}")
         traceback.print_exc()
-        return {"error": str(e)}
+        return {
+            "error": str(e),
+            "status": "error"
+        }
 
 if __name__ == "__main__":
     import uvicorn
